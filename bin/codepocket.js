@@ -49,16 +49,75 @@ function injectMcpConfig(port) {
 
 // ── Helpers ──
 
+/**
+ * Encode a directory path the same way Claude Code does:
+ * resolve() then replace non-alphanumeric with '-'
+ */
+function encodeProjectPath(dir) {
+  return path.resolve(dir).replace(/[^a-zA-Z0-9]/g, '-')
+}
+
+/**
+ * Find the Claude Code session ID (.jsonl file) for a given working directory.
+ * Tries to match by directory encoding; falls back to most recent valid file.
+ */
+function findClaudeSessionFile(directory) {
+  const claudeConfigDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
+  const projectId = encodeProjectPath(directory)
+  const projectDir = path.join(claudeConfigDir, 'projects', projectId)
+
+  if (!fs.existsSync(projectDir)) return null
+
+  try {
+    const files = fs.readdirSync(projectDir)
+      .filter(f => f.endsWith('.jsonl'))
+      .map(f => {
+        const filePath = path.join(projectDir, f)
+        try {
+          const stat = fs.statSync(filePath)
+          // Check file has real content (at least one line with uuid)
+          const data = fs.readFileSync(filePath, 'utf-8').split('\n')
+          const hasContent = data.some(line => {
+            try { return typeof JSON.parse(line).uuid === 'string' }
+            catch { return false }
+          })
+          return { name: f.replace('.jsonl', ''), mtime: stat.mtime.getTime(), hasContent }
+        } catch { return null }
+      })
+      .filter(f => f && f.hasContent)
+      .sort((a, b) => b.mtime - a.mtime)
+
+    return files.length > 0 ? files[0].name : null
+  } catch { return null }
+}
+
 function findHubBin() {
-  const bundledBin = path.join(__dirname, '..', 'vendor', process.platform === 'win32' ? 'cpkt-hub.exe' : 'cpkt-hub')
+  // 1. Platform-specific npm package (e.g. @tina_summer/codepocket-win32-x64)
+  const platformTag = `${process.platform}-${process.arch}`
+  const platformBinName = process.platform === 'win32' ? 'codepocket.exe' : 'codepocket'
+  const platformBin = path.join(__dirname, '..', 'node_modules', `@tina_summer`, `codepocket-${platformTag}`, 'bin', platformBinName)
+  if (fs.existsSync(platformBin)) return platformBin
+
+  // 2. Bundled vendor binary
+  const vendorBinName = process.platform === 'win32' ? 'cpkt-hub.exe' : 'cpkt-hub'
+  const bundledBin = path.join(__dirname, '..', 'vendor', vendorBinName)
   if (fs.existsSync(bundledBin)) return bundledBin
-  try { const r = execSync('which cpkt-hub 2>/dev/null').toString().trim(); if (r) return r } catch {}
+
+  // 3. System PATH
+  const cmd = process.platform === 'win32' ? 'where codepocket' : 'which codepocket 2>/dev/null'
+  try { const r = execSync(cmd).toString().trim().split(/\r?\n/)[0]; if (r) return r } catch {}
+  const cmd2 = process.platform === 'win32' ? 'where cpkt-hub' : 'which cpkt-hub 2>/dev/null'
+  try { const r = execSync(cmd2).toString().trim().split(/\r?\n/)[0]; if (r) return r } catch {}
   return null
 }
 
-function isHubRunning(hubUrl) {
+async function isHubRunning(hubUrl) {
   try {
-    return execSync(`curl -s -o /dev/null -w "%{http_code}" ${hubUrl}/ 2>/dev/null`).toString().trim() === '200'
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 2000)
+    const res = await fetch(`${hubUrl}/api/sessions`, { signal: controller.signal })
+    clearTimeout(timer)
+    return res.status > 0 // Any HTTP response means hub is up
   } catch { return false }
 }
 
@@ -99,7 +158,7 @@ if (args[0] === 'stop') {
     console.log('[codepocket] Not running')
     process.exit(0)
   }
-  try { process.kill(pid, 'SIGTERM') } catch {}
+  try { process.kill(pid, process.platform === 'win32' ? 'SIGKILL' : 'SIGTERM') } catch {}
   try { fs.unlinkSync(PID_FILE) } catch {}
   console.log(`[codepocket] Stopped (PID ${pid})`)
   process.exit(0)
@@ -114,8 +173,20 @@ if (args[0] === 'logs') {
   }
   const lines = parseInt(args[1]) || 50
   try {
-    const { execSync } = require('child_process')
-    execSync(`tail -n ${lines} -f "${logFile}"`, { stdio: 'inherit' })
+    if (process.platform === 'win32') {
+      // Windows: read last N lines and keep watching
+      const content = fs.readFileSync(logFile, 'utf-8').split('\n').slice(-lines).join('\n')
+      process.stdout.write(content)
+      const watcher = fs.watch(logFile, () => {
+        try {
+          const updated = fs.readFileSync(logFile, 'utf-8').split('\n').slice(-1)[0]
+          process.stdout.write(updated + '\n')
+        } catch {}
+      })
+      process.on('SIGINT', () => { watcher.close(); process.exit(0) })
+    } else {
+      spawn('tail', ['-n', String(lines), '-f', logFile], { stdio: 'inherit' })
+    }
   } catch {}
   process.exit(0)
 }
@@ -220,12 +291,27 @@ function log(msg) {
 
 // ── Hub ──
 
-function startHub(hubBin) {
+function waitForHub() {
   return new Promise((resolve) => {
     if (noHub) { resolve(); return }
-    if (isHubRunning(hubUrl)) { resolve(); return }
-    if (!hubBin) { resolve(); return }
+    isHubRunning(hubUrl).then(up => { if (up) { resolve(); return } })
+    let attempts = 0
+    const check = setInterval(() => {
+      attempts++
+      isHubRunning(hubUrl).then(up => {
+        if (up) { clearInterval(check); resolve() }
+        else if (attempts > 30) { clearInterval(check); resolve() }
+      })
+    }, 1000)
+  })
+}
 
+async function startHub(hubBin) {
+  if (noHub) return
+  if (await isHubRunning(hubUrl)) return
+  if (!hubBin) return
+
+  return new Promise((resolve) => {
     const hub = spawn(hubBin, ['hub', 'start'], {
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: false,
@@ -242,8 +328,8 @@ function startHub(hubBin) {
       }
     })
 
-    setTimeout(() => {
-      if (!started && isHubRunning(hubUrl)) { started = true }
+    setTimeout(async () => {
+      if (!started && await isHubRunning(hubUrl)) { started = true }
       resolve()
     }, 8000)
 
@@ -277,9 +363,9 @@ async function authenticateHub(token) {
 // ── SSE ──
 
 async function startSSE() {
-  const url = `${hubUrl}/api/events?token=${encodeURIComponent(jwt)}&all=true`
+  const url = `${hubUrl}/api/events?all=true`
   try {
-    const res = await fetch(url, { headers: { Accept: 'text/event-stream' } })
+    const res = await fetch(url, { headers: { Accept: 'text/event-stream', ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}) } })
     if (!res.ok || !res.body) { setTimeout(startSSE, 5000); return }
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
@@ -307,6 +393,11 @@ async function startSSE() {
 
 function connectRelay() {
   let savedSession = null
+
+  // Warn about insecure ws:// connections to non-localhost
+  if (relayUrl && relayUrl.startsWith('ws://') && !relayUrl.includes('127.0.0.1') && !relayUrl.includes('localhost')) {
+    log(`[codepocket] ⚠ 警告: 使用非加密 ws:// 连接到远程服务器，建议使用 wss://`)
+  }
   try { savedSession = JSON.parse(fs.readFileSync(SESSION_FILE, 'utf-8')) } catch {}
 
   if (relayPingInterval) { clearInterval(relayPingInterval); relayPingInterval = null }
@@ -321,8 +412,10 @@ function connectRelay() {
       sessionToken: savedSession?.sessionToken || undefined,
     }))
     relayPingInterval = setInterval(() => {
-      if (relayWs?.readyState === WebSocket.OPEN) relayWs.ping()
-    }, 30000)
+      if (relayWs?.readyState === WebSocket.OPEN) {
+        relayWs.send(JSON.stringify({ type: 'ping' }))
+      }
+    }, 25000)
   })
 
   relayWs.on('message', (raw) => {
@@ -346,10 +439,12 @@ function connectRelay() {
         break
       }
       case 'rest-request': {
+        log(`[DEBUG:relay] rest-request: ${msg.method} ${msg.path}`)
         forwardToHub(msg.requestId, msg.method, msg.path, msg.body)
         break
       }
       case 'auth-request': {
+        log(`[DEBUG:relay] auth-request`)
         handleAuthRequest(msg.requestId, msg.accessToken)
         break
       }
@@ -362,10 +457,12 @@ function connectRelay() {
         break
       }
       case 'spawn-session': {
+        log(`[DEBUG:relay] >>> spawn-session received, directory=${msg.directory}`)
         handleSpawnSession(msg.requestId, msg.directory)
         break
       }
       case 'resume-session': {
+        log(`[DEBUG:relay] >>> resume-session received, sessionId=${msg.sessionId}`)
         handleResumeSession(msg.requestId, msg.sessionId)
         break
       }
@@ -388,6 +485,25 @@ function sendToRelay(msg) {
   if (relayWs?.readyState === WebSocket.OPEN) relayWs.send(JSON.stringify(msg))
 }
 
+function sendSpawnResult(requestId, sessionId, error) {
+  const msg = error
+    ? { type: 'spawn-session-result', requestId, success: false, error }
+    : { type: 'spawn-session-result', requestId, success: true, sessionId }
+  // Retry sending if relay connection is temporarily down
+  if (relayWs?.readyState === WebSocket.OPEN) {
+    relayWs.send(JSON.stringify(msg))
+  } else {
+    log(`[codepocket] Relay not open, retrying spawn result in 2s...`)
+    setTimeout(() => {
+      if (relayWs?.readyState === WebSocket.OPEN) {
+        relayWs.send(JSON.stringify(msg))
+      } else {
+        log(`[codepocket] Failed to send spawn result, relay still down`)
+      }
+    }, 2000)
+  }
+}
+
 async function doForwardToHub(requestId, method, p, body) {
   const init = {
     method,
@@ -398,6 +514,11 @@ async function doForwardToHub(requestId, method, p, body) {
 }
 
 async function forwardToHub(requestId, method, p, body) {
+  // Only allow proxying to /api/ paths
+  if (!p || !p.startsWith('/api/')) {
+    sendToRelay({ type: 'rest-response', requestId, status: 403, data: { error: 'Forbidden path' } })
+    return
+  }
   try {
     let res = await doForwardToHub(requestId, method, p, body)
     if (res.status === 401) {
@@ -428,62 +549,142 @@ async function handleAuthRequest(requestId, accessToken) {
 }
 
 async function handleSpawnSession(requestId, directory) {
+  log(`[DEBUG:spawn] === START spawn-session ===`)
+  log(`[DEBUG:spawn] requestId=${requestId}, raw directory=${directory}`)
+  log(`[DEBUG:spawn] hubBin=${hubBin}, hubUrl=${hubUrl}, jwt=${jwt ? 'set' : 'EMPTY'}`)
+
   if (!hubBin) {
+    log(`[DEBUG:spawn] FAIL: hubBin is null`)
     sendToRelay({ type: 'spawn-session-result', requestId, success: false, error: 'Hub binary not found' })
     return
   }
   if (!directory || typeof directory !== 'string') {
+    log(`[DEBUG:spawn] FAIL: directory invalid`)
     sendToRelay({ type: 'spawn-session-result', requestId, success: false, error: 'Directory is required' })
     return
   }
 
   // Expand ~ to home directory
   directory = directory.replace(/^~/, os.homedir())
+  const absDir = path.resolve(directory)
 
-  log(`[codepocket] Spawning session in: ${directory}`)
+  // Only allow spawning in home directory
+  const home = os.homedir()
+  if (!absDir.startsWith(home)) {
+    log(`[DEBUG:spawn] FAIL: directory outside home: ${absDir}`)
+    sendToRelay({ type: 'spawn-session-result', requestId, success: false, error: 'Access denied: directory outside home' })
+    return
+  }
+  if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
+    log(`[DEBUG:spawn] FAIL: directory does not exist: ${absDir}`)
+    sendToRelay({ type: 'spawn-session-result', requestId, success: false, error: 'Directory does not exist' })
+    return
+  }
+
+  log(`[DEBUG:spawn] Expanded directory: ${absDir}`)
 
   try {
-    const child = spawn(hubBin, ['--path', directory], {
+    const spawnArgs = ['claude', '--codepocket-starting-mode', 'remote']
+    log(`[DEBUG:spawn] Spawning: ${hubBin} ${spawnArgs.join(' ')} in ${absDir}`)
+
+    const child = spawn(hubBin, spawnArgs, {
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
+      cwd: absDir,
       env: { ...process.env, ...HOME_ENV },
     })
+    log(`[DEBUG:spawn] Process spawned, PID=${child.pid}`)
+    let spawnStderr = ''
+    child.stderr.on('data', (d) => {
+      const text = d.toString().trim()
+      if (text) {
+        spawnStderr += text + '\n'
+        log(`[DEBUG:spawn] stderr: ${text.slice(0, 500)}`)
+      }
+    })
+    child.stdout.on('data', (d) => {
+      const text = d.toString().trim()
+      if (text) log(`[DEBUG:spawn] stdout: ${text.slice(0, 500)}`)
+    })
     child.unref()
+    child.on('error', (err) => {
+      log(`[DEBUG:spawn] Process error: ${err.message}`)
+    })
+    child.on('exit', (code, signal) => {
+      log(`[DEBUG:spawn] Process exited: code=${code}, signal=${signal}, PID=${child.pid}`)
+      if (spawnStderr) log(`[DEBUG:spawn] Full stderr:\n${spawnStderr.slice(0, 2000)}`)
+    })
+
+    // Refresh JWT before polling
+    log(`[DEBUG:spawn] Refreshing JWT...`)
+    try {
+      const token = await findHubToken()
+      jwt = await authenticateHub(token)
+      log(`[DEBUG:spawn] JWT refreshed OK`)
+    } catch (err) {
+      log(`[DEBUG:spawn] JWT refresh failed: ${err.message}`)
+    }
 
     // Wait for session to be created by polling /sessions
+    const spawnTime = Date.now()
     let sessionId = null
+    let sessionActive = false
     for (let i = 0; i < 30; i++) {
       await new Promise(r => setTimeout(r, 1000))
       try {
-        const res = await fetch(`${hubUrl}/api/sessions`, {
+        let res = await fetch(`${hubUrl}/api/sessions`, {
           headers: jwt ? { Authorization: `Bearer ${jwt}` } : {},
         })
+        // Refresh JWT on 401
+        if (res.status === 401) {
+          log(`[DEBUG:spawn] Poll #${i + 1}: got 401, refreshing JWT...`)
+          try {
+            const token = await findHubToken()
+            jwt = await authenticateHub(token)
+            res = await fetch(`${hubUrl}/api/sessions`, {
+              headers: { Authorization: `Bearer ${jwt}` },
+            })
+          } catch (err) {
+            log(`[DEBUG:spawn] JWT refresh on 401 failed: ${err.message}`)
+          }
+        }
         const data = await res.json()
         const sessions = data.sessions || (Array.isArray(data) ? data : [])
+        log(`[DEBUG:spawn] Poll #${i + 1}: ${sessions.length} sessions, status=${res.status}`)
+
+        // Match by path AND updated after spawn (avoid stale sessions)
         const match = sessions.find(s =>
-          s.metadata?.path === directory && s.id
+          s.metadata?.path === absDir && s.id
+          && (!s.updatedAt || s.updatedAt * 1000 >= spawnTime - 5000)
         )
         if (match) {
           sessionId = match.id
-          break
+          sessionActive = !!match.active
+          log(`[DEBUG:spawn] Poll #${i + 1}: FOUND session=${sessionId}, active=${sessionActive}`)
+          if (sessionActive) break  // found and active, done
+          // Session exists but not yet active — keep polling
         }
-      } catch {}
+      } catch (err) {
+        log(`[DEBUG:spawn] Poll #${i + 1}: fetch error: ${err.message}`)
+      }
     }
 
     if (sessionId) {
-      log(`[codepocket] Session created: ${sessionId}`)
-      sendToRelay({ type: 'spawn-session-result', requestId, success: true, sessionId })
+      log(`[DEBUG:spawn] RESULT: sessionId=${sessionId}, active=${sessionActive}`)
     } else {
-      // Timeout but process started — might still be initializing
-      sendToRelay({ type: 'spawn-session-result', requestId, success: true, sessionId: null, warning: 'Session initializing' })
+      log(`[DEBUG:spawn] RESULT: session NOT FOUND after 30 polls, directory=${absDir}`)
     }
+    sendSpawnResult(requestId, sessionId)
   } catch (err) {
-    console.error(`[codepocket] Spawn failed: ${err.message}`)
-    sendToRelay({ type: 'spawn-session-result', requestId, success: false, error: err.message })
+    log(`[DEBUG:spawn] EXCEPTION: ${err.message}`)
+    sendSpawnResult(requestId, null, err.message)
   }
 }
 
 async function handleResumeSession(requestId, sessionId) {
+  log(`[DEBUG:resume] === START resume-session ===`)
+  log(`[DEBUG:resume] requestId=${requestId}, sessionId=${sessionId}`)
+
   if (!hubBin) {
     sendToRelay({ type: 'resume-session-result', requestId, success: false, error: 'Hub binary not found' })
     return
@@ -493,10 +694,8 @@ async function handleResumeSession(requestId, sessionId) {
     return
   }
 
-  log(`[codepocket] Resuming session: ${sessionId}`)
-
   try {
-    // 1. Fetch session metadata from Hub
+    // 1. Fetch session metadata to get the working directory
     let res = await fetch(`${hubUrl}/api/sessions/${sessionId}`, {
       headers: jwt ? { Authorization: `Bearer ${jwt}` } : {},
     })
@@ -514,58 +713,140 @@ async function handleResumeSession(requestId, sessionId) {
     const data = await res.json()
     const session = data.session || data
     const directory = (session.metadata?.path || '').replace(/^~/, os.homedir())
-    const claudeSessionId = session.metadata?.claudeSessionId || session.id
-
     if (!directory) {
       sendToRelay({ type: 'resume-session-result', requestId, success: false, error: 'Session has no working directory' })
       return
     }
 
-    // 2. Spawn with --resume
-    log(`[codepocket] Spawning resume: --path ${directory} --resume ${claudeSessionId}`)
-    const child = spawn(hubBin, ['--path', directory, '--resume', claudeSessionId], {
+    // 2. Spawn in remote mode with --resume to load old conversation context
+    let claudeSessionId = session.metadata?.agentSessionId || session.metadata?.claudeSessionId
+    if (!claudeSessionId) {
+      claudeSessionId = findClaudeSessionFile(directory)
+      log(`[DEBUG:resume] claudeSessionId from file scan: ${claudeSessionId || 'NOT FOUND'}`)
+    }
+    const spawnArgs = ['claude', '--codepocket-starting-mode', 'remote']
+    if (claudeSessionId) {
+      spawnArgs.push('--resume', claudeSessionId)
+    }
+    log(`[DEBUG:resume] claudeSessionId: ${claudeSessionId || 'NONE'}`)
+
+    // Log sessions BEFORE spawn
+    try {
+      const beforeRes = await fetch(`${hubUrl}/api/sessions`, {
+        headers: jwt ? { Authorization: `Bearer ${jwt}` } : {},
+      })
+      const beforeData = await beforeRes.json()
+      const beforeSessions = beforeData.sessions || []
+      const dirSessions = beforeSessions.filter(s => s.metadata?.path === directory)
+      log(`[DEBUG:resume] BEFORE spawn: ${dirSessions.length} sessions for ${directory}: ${dirSessions.map(s => `${s.id}(active=${s.active})`).join(', ')}`)
+    } catch {}
+
+    log(`[DEBUG:resume] Spawning: ${hubBin} ${spawnArgs.join(' ')} (cwd=${directory})`)
+    log(`[DEBUG:resume] ENV CODEPOCKET_HOME=${process.env.CODEPOCKET_HOME || HOME_ENV.CODEPOCKET_HOME}`)
+    const child = spawn(hubBin, spawnArgs, {
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
+      cwd: directory,
       env: { ...process.env, ...HOME_ENV },
     })
-    child.unref()
+    log(`[DEBUG:resume] Process spawned, PID=${child.pid}`)
 
-    // 3. Poll for session to become active
-    let resumed = false
+    // Check if process is still alive after 500ms
+    setTimeout(() => {
+      try {
+        process.kill(child.pid, 0)
+        log(`[DEBUG:resume] Health check: PID=${child.pid} is alive`)
+      } catch (e) {
+        log(`[DEBUG:resume] Health check: PID=${child.pid} is DEAD already: ${e.message}`)
+      }
+    }, 500)
+
+    let resumeStderr = ''
+    child.stderr.on('data', (d) => {
+      const text = d.toString().trim()
+      if (text) {
+        resumeStderr += text + '\n'
+        log(`[DEBUG:resume] stderr: ${text.slice(0, 500)}`)
+      }
+    })
+    child.stdout.on('data', (d) => {
+      const text = d.toString().trim()
+      if (text) log(`[DEBUG:resume] stdout: ${text.slice(0, 500)}`)
+    })
+    child.unref()
+    child.on('error', (err) => {
+      log(`[DEBUG:resume] Process error: ${err.message}`)
+    })
+    child.on('exit', (code, signal) => {
+      log(`[DEBUG:resume] Process exited: code=${code}, signal=${signal}, PID=${child.pid}`)
+      if (resumeStderr) log(`[DEBUG:resume] Full stderr:\n${resumeStderr.slice(0, 2000)}`)
+    })
+
+    // 3. Refresh JWT and poll for new session
+    try {
+      const token = await findHubToken()
+      jwt = await authenticateHub(token)
+    } catch (err) {
+      log(`[DEBUG:resume] JWT refresh failed: ${err.message}`)
+    }
+
+    const spawnTime = Date.now()
+    let newSessionId = null
     for (let i = 0; i < 30; i++) {
       await new Promise(r => setTimeout(r, 1000))
       try {
-        const pollRes = await fetch(`${hubUrl}/api/sessions`, {
+        let pollRes = await fetch(`${hubUrl}/api/sessions`, {
           headers: jwt ? { Authorization: `Bearer ${jwt}` } : {},
         })
+        if (pollRes.status === 401) {
+          const token = await findHubToken()
+          jwt = await authenticateHub(token)
+          pollRes = await fetch(`${hubUrl}/api/sessions`, {
+            headers: { Authorization: `Bearer ${jwt}` },
+          })
+        }
         const pollData = await pollRes.json()
         const sessions = pollData.sessions || (Array.isArray(pollData) ? pollData : [])
+        // Find a NEW session (created after spawn) for the same directory
         const match = sessions.find(s =>
-          s.metadata?.path === directory && s.active
+          s.metadata?.path === directory && s.id
+          && (!s.updatedAt || s.updatedAt * 1000 >= spawnTime - 5000)
+          && s.id !== sessionId
         )
         if (match) {
-          resumed = true
-          break
+          newSessionId = match.id
+          log(`[DEBUG:resume] Poll #${i + 1}: FOUND new session=${match.id}, active=${!!match.active}`)
+          if (match.active) break
         }
-      } catch {}
+      } catch (err) {
+        log(`[DEBUG:resume] Poll #${i + 1}: error: ${err.message}`)
+      }
     }
 
-    if (resumed) {
-      log(`[codepocket] Session resumed: ${sessionId}`)
-      sendToRelay({ type: 'resume-session-result', requestId, success: true, sessionId })
+    if (newSessionId) {
+      // Don't delete old session — mini-program needs it for message history
+      log(`[DEBUG:resume] RESULT: new session=${newSessionId}, old session=${sessionId} preserved for history`)
+      sendToRelay({ type: 'resume-session-result', requestId, success: true, sessionId: newSessionId, oldSessionId: sessionId })
     } else {
+      log(`[DEBUG:resume] RESULT: no new session found after 30 polls`)
       sendToRelay({ type: 'resume-session-result', requestId, success: true, sessionId: null, warning: 'Session resuming' })
     }
   } catch (err) {
-    console.error(`[codepocket] Resume failed: ${err.message}`)
+    log(`[DEBUG:resume] EXCEPTION: ${err.message}`)
     sendToRelay({ type: 'resume-session-result', requestId, success: false, error: err.message })
   }
 }
 
 function handleListDir(requestId, dirPath) {
   try {
-    const resolved = (dirPath || '~').replace(/^~/, os.homedir())
+    const home = os.homedir()
+    const resolved = (dirPath || '~').replace(/^~/, home)
     const abs = path.resolve(resolved)
+    // Only allow listing under home directory
+    if (!abs.startsWith(home)) {
+      sendToRelay({ type: 'list-dir-result', requestId, error: 'Access denied: directory outside home' })
+      return
+    }
     const entries = fs.readdirSync(abs, { withFileTypes: true })
       .filter(d => d.isDirectory())
       .map(d => ({ name: d.name, path: path.join(abs, d.name) }))
@@ -579,22 +860,31 @@ function handleListDir(requestId, dirPath) {
 // ── Background connect: auth + MCP + SSE + relay ──
 
 async function connectInBackground() {
+  log(`[DEBUG:bg] connectInBackground called, relayUrl=${relayUrl || 'EMPTY'}`)
   if (!relayUrl) {
+    log(`[DEBUG:bg] No relay URL configured, skipping background connect`)
     console.log('[codepocket] 未配置 Relay 地址，手机连接功能不可用')
     return
   }
   try {
     const token = await findHubToken()
     jwt = await authenticateHub(token)
-  } catch {}
+    log(`[DEBUG:bg] JWT acquired OK`)
+  } catch (err) {
+    log(`[DEBUG:bg] JWT acquire failed: ${err.message}`)
+  }
 
   try {
     const mcpPort = await startMcpServer(sendToRelay)
     injectMcpConfig(mcpPort)
-  } catch {}
+    log(`[DEBUG:bg] MCP server started on port ${mcpPort}`)
+  } catch (err) {
+    log(`[DEBUG:bg] MCP server failed: ${err.message}`)
+  }
 
   startSSE()
   connectRelay()
+  log(`[DEBUG:bg] Background connect complete`)
 }
 
 // ── Main ──
@@ -603,6 +893,10 @@ async function run() {
 
   // 1. Key setup (interactive if first time)
   if (!relayKey) {
+    if (process.env.CODEPOCKET_DAEMON) {
+      console.error('[codepocket] ✗ 无 Key，请在前台运行 codepocket 配置')
+      process.exit(1)
+    }
     console.log('[codepocket] 首次使用，请输入 Key')
     console.log('  在 CodePocket 小程序中获取 Key →')
     relayKey = await new Promise((resolve) => {
@@ -628,18 +922,43 @@ async function run() {
     console.log('[codepocket] ✓ 配置已保存')
   }
 
-  // 2. Start hub (quiet, wait for ready)
-  if (!noHub) {
-    await startHub(hubBin)
+  // 2. Daemon mode: full hub + relay setup
+  if (process.env.CODEPOCKET_DAEMON) {
+    if (!noHub) await startHub(hubBin)
+    connectInBackground()
+    console.log('[codepocket] ✓ 后台服务已就绪，等待小程序...')
+    return
   }
 
-  // 3. Connect relay (auth + MCP + SSE + relay)
-  connectInBackground()
-
-  // 4. Daemon mode — just wait
-  if (process.env.CODEPOCKET_DAEMON || CONNECT_ONLY) {
+  // 3. Connect-only mode (same as old daemon for manual use)
+  if (CONNECT_ONLY) {
+    if (!noHub) await startHub(hubBin)
+    connectInBackground()
     console.log('[codepocket] ✓ 已连接，等待小程序...')
     return
+  }
+
+  // 4. Foreground: ensure daemon running, then just spawn Claude
+  if (!noHub) {
+    const daemonPid = checkRunning()
+    if (!daemonPid) {
+      // Auto-start daemon
+      fs.mkdirSync(LOG_DIR, { recursive: true })
+      const logFile = getLogFile()
+      const out = fs.openSync(logFile, 'a')
+      const daemonChild = spawn(process.argv[0], [process.argv[1], 'start'], {
+        stdio: ['ignore', out, out],
+        detached: true,
+        env: { ...process.env, CODEPOCKET_DAEMON: '1' },
+      })
+      daemonChild.unref()
+      fs.writeFileSync(PID_FILE, String(daemonChild.pid))
+      console.log(`[codepocket] ✓ 后台服务已启动 (PID ${daemonChild.pid})`)
+    } else {
+      console.log(`[codepocket] ✓ 后台服务运行中 (PID ${daemonPid})`)
+    }
+    // Wait for hub to be ready (started by daemon)
+    await waitForHub()
   }
 
   // 5. Launch Claude Code (foreground)
